@@ -9,41 +9,32 @@ st.set_page_config(
 )
 st.title("🧾 GP Cargo 表格明細發票自動轉 Excel 工具")
 st.caption(
-    "精準鎖定 INVOICE #（如 1260915-M / 1260915-FP）、Invoice date、TOTAL 純數字，並完整展開所有 1~N 列 BOL 與 SKU！"
+    "精準擷取 INVOICE #（如 1260915-M / 1260915-FP）、Invoice date、TOTAL 純數字，並完整展開所有 BOL 與 SKU！"
 )
 
 
 def parse_table_invoice(file_bytes, filename):
-    """解析表格型 GP Cargo 發票（依據項次座標切分，支援任意訂單號格式與多行儲存格）"""
+    """使用純文字區塊切分法解析 GP Cargo 表格明細發票"""
     full_text = ""
-    all_words = []
-
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-        for page_idx, page in enumerate(pdf.pages):
-            t = page.extract_text(x_tolerance=3, y_tolerance=3) or ""
+        for page in pdf.pages:
+            t = page.extract_text() or ""
             full_text += t + "\n"
-            words = page.extract_words(x_tolerance=3, y_tolerance=3)
-            for w in words:
-                w["page"] = page_idx
-                all_words.append(w)
 
     # ================= 1. INVOICE NUMBER =================
+    # 必須包含至少一個連字號與數字（如 1260915-M, 1260915-FP, 091726-005），絕不抓 Delta 或 9805
     invoice_number = ""
-    inv_code_match = re.search(r"\b(\d{6,8}-[A-Za-z0-9]{1,5})\b", full_text)
-    if inv_code_match:
-        invoice_number = inv_code_match.group(1).strip()
+    inv_match = re.search(
+        r"\b(\d{6,8}\s*-\s*[A-Za-z0-9]{1,5})\b", full_text
+    )
+    if inv_match:
+        invoice_number = re.sub(r"\s+", "", inv_match.group(1)).strip()
     else:
-        inv_2_match = re.search(r"\b(\d{2}-\d{5,}[A-Za-z0-9\-]*)\b", full_text)
+        inv_2_match = re.search(
+            r"\b(\d{2}\s*-\s*\d{5,}[A-Za-z0-9\-]*)\b", full_text
+        )
         if inv_2_match:
-            invoice_number = inv_2_match.group(1).strip()
-        else:
-            inv_below = re.search(
-                r"INVOICE\s*#\s+DATE\s*\n\s*([A-Za-z0-9\-]+)",
-                full_text,
-                re.IGNORECASE,
-            )
-            if inv_below and inv_below.group(1).strip() != "9805":
-                invoice_number = inv_below.group(1).strip()
+            invoice_number = re.sub(r"\s+", "", inv_2_match.group(1)).strip()
 
     # ================= 2. INVOICE DATE =================
     date_match = re.search(
@@ -73,109 +64,68 @@ def parse_table_invoice(file_bytes, filename):
         except ValueError:
             total_amount = None
 
-    # ================= 4. 依據表頭 X 座標定位 BOL 與 SKU，並以左側項次切分列 =================
+    # ================= 4. 切出明細區塊並逐列解析 BOL 與 SKU =================
     detail_items = []
-    if all_words:
-        hash_x_range = None
-        bol_x_range = None
-        sku_x_range = None
-        qty_x0 = None
-        dn_x0 = None
-        header_top_by_page = {}
 
-        for w in all_words:
-            txt_up = w["text"].upper()
-            if txt_up == "#":
-                hash_x_range = (w["x0"] - 10, w["x1"] + 15)
-                header_top_by_page[w["page"]] = w["top"]
-            elif txt_up in ("BOL", "BOL#"):
-                bol_x_range = (w["x0"] - 15, w["x1"] + 65)
-                header_top_by_page[w["page"]] = w["top"]
-            elif txt_up in ("DN", "DN#"):
-                dn_x0 = w["x0"]
-            elif txt_up == "SKU":
-                sku_x_range = (w["x0"] - 15, w["x1"] + 65)
-                header_top_by_page[w["page"]] = w["top"]
-            elif txt_up == "QTY":
-                qty_x0 = w["x0"]
+    # 截取表頭 AMOUNT 之後、頁尾 TOTAL 之前的明細區文字
+    body_match = re.search(
+        r"DESCRIPTION\s+AMOUNT\s*\n(.*?)(?=\n\s*TOTAL\b|\n\s*Please make payment|$)",
+        full_text,
+        re.DOTALL | re.IGNORECASE,
+    )
+    body_text = body_match.group(1) if body_match else full_text
 
-        if bol_x_range and dn_x0 and dn_x0 > bol_x_range[0]:
-            bol_x_range = (bol_x_range[0], dn_x0 - 5)
-        if sku_x_range and qty_x0 and qty_x0 > sku_x_range[0]:
-            sku_x_range = (sku_x_range[0], qty_x0 - 5)
+    # 依照每列開頭的「項次 (1~99) + 訂單編號 (含連字號或英數)」切分成獨立列區塊
+    row_blocks = re.split(
+        r"(?=\n?\s*\d{1,2}\s+[A-Za-z0-9]{2,}-\d+)", "\n" + body_text
+    )
 
-        # 尋找表格最左側項次數字 (1, 2, 3...) 作為每列錨點
-        row_anchors = []
-        for w in all_words:
-            p_num = w["page"]
-            min_y = header_top_by_page.get(p_num, 0) + 5
-            if w["top"] > min_y and re.match(r"^\d{1,3}$", w["text"]):
-                cx = (w["x0"] + w["x1"]) / 2
-                if hash_x_range and (hash_x_range[0] <= cx <= hash_x_range[1]):
-                    row_anchors.append((p_num, w["top"]))
-                elif not hash_x_range and cx < 75:
-                    row_anchors.append((p_num, w["top"]))
+    for block in row_blocks:
+        block = block.strip()
+        if not block or not re.match(r"^\d{1,2}\s+[A-Za-z0-9]{2,}-\d+", block):
+            continue
 
-        # 備援：若左側沒有項次欄，改抓訂單號欄 (x0 介於 65~135) 的首行
-        if not row_anchors:
-            for w in all_words:
-                p_num = w["page"]
-                min_y = header_top_by_page.get(p_num, 0) + 5
-                if w["top"] > min_y and re.match(r"^[A-Z]{2}\d+-\d+$", w["text"], re.IGNORECASE):
-                    row_anchors.append((p_num, w["top"]))
+        # 把斷行的連字號料號接起來 (例如 CLSCU-AA401-\n001 -> CLSCU-AA401-001)
+        block_clean = re.sub(r"-\s*\n\s*", "-", block)
 
-        row_anchors.sort(key=lambda x: (x[0], x[1]))
+        # 記錄說明欄內 DN# 後方的號碼，避免誤抓為 10 碼數字 SKU
+        dn_in_desc = set(
+            re.findall(r"DN#\s*(\d{8,12})", block_clean, flags=re.IGNORECASE)
+        )
 
-        if row_anchors and sku_x_range:
-            for idx, (p_num, y_start) in enumerate(row_anchors):
-                if idx + 1 < len(row_anchors) and row_anchors[idx + 1][0] == p_num:
-                    y_end = row_anchors[idx + 1][1] - 3
-                else:
-                    page_bottoms = [
-                        w["top"] - 5
-                        for w in all_words
-                        if w["page"] == p_num
-                        and w["top"] > y_start
-                        and w["text"].upper() in ("TOTAL", "PLEASE")
-                    ]
-                    y_end = min(page_bottoms) if page_bottoms else (y_start + 130)
+        # 移除左側說明欄內的 MBL# / HBL# / EN# / Invoice# / DN# 干擾字樣
+        block_no_refs = re.sub(
+            r"(?:MBL|HBL|EN|Invoice|DN)#\s*[A-Za-z0-9\-]+;?",
+            " ",
+            block_clean,
+            flags=re.IGNORECASE,
+        )
 
-                row_words = [
-                    w
-                    for w in all_words
-                    if w["page"] == p_num and (y_start - 4) <= w["top"] <= y_end
-                ]
-                row_words.sort(key=lambda w: (round(w["top"], 1), w["x0"]))
+        # 1) 抓取 BOL（獨立欄位中的 3碼-7~9碼數字，如 695-56627351）
+        bol_matches = re.findall(r"\b(\d{3}-\d{7,9})\b", block_no_refs)
+        bol_str = " / ".join(dict.fromkeys(bol_matches))
 
-                bol_tokens = []
-                if bol_x_range:
-                    bol_tokens = [
-                        w["text"].strip()
-                        for w in row_words
-                        if bol_x_range[0] <= (w["x0"] + w["x1"]) / 2 <= bol_x_range[1]
-                    ]
+        # 2) 抓取 SKU：
+        # 情況 A：英數混合料號 (如 CLSCU-AA401-001)
+        alpha_skus = re.findall(
+            r"\b([A-Z]{3,}-[A-Z0-9]+-[A-Z0-9]+)\b", block_no_refs
+        )
+        # 情況 B：10 碼純數字料號 (如 0700091511, 3484170702)，排除說明欄已出現的 DN 號
+        num_skus = [
+            n
+            for n in re.findall(r"\b(\d{10})\b", block_no_refs)
+            if n not in dn_in_desc
+        ]
 
-                sku_tokens = [
-                    w["text"].strip()
-                    for w in row_words
-                    if sku_x_range[0] <= (w["x0"] + w["x1"]) / 2 <= sku_x_range[1]
-                ]
+        all_skus = list(dict.fromkeys(alpha_skus + num_skus))
+        sku_str = " / ".join(all_skus)
 
-                bol_str = " / ".join(bol_tokens).strip()
-                raw_sku_joined = "\n".join(sku_tokens)
-                raw_sku_joined = re.sub(r"-\s*\n\s*", "-", raw_sku_joined)
-                sku_lines = [
-                    re.sub(r"^SKU#?\s*", "", line.strip(), flags=re.IGNORECASE)
-                    for line in raw_sku_joined.splitlines()
-                    if line.strip()
-                ]
-                sku_str = " / ".join(sku_lines)
-
-                detail_items.append({"BOL": bol_str, "SKU": sku_str})
+        detail_items.append({"BOL": bol_str, "SKU": sku_str})
 
     if not detail_items:
         detail_items.append({"BOL": "", "SKU": ""})
 
+    # 組裝展開列：第 1 列放主檔資訊，第 2 列起留空
     rows = []
     for i, item in enumerate(detail_items):
         if i == 0:
@@ -197,7 +147,7 @@ def parse_table_invoice(file_bytes, filename):
                 "SKU": item["SKU"],
             })
 
-    return rows
+    return rows, full_text
 
 
 # ==================== 操作介面 ====================
@@ -222,11 +172,13 @@ with col2:
 
 if uploaded_files:
     all_rows = []
+    debug_texts = {}
     progress_bar = st.progress(0)
 
     for i, file in enumerate(uploaded_files):
-        file_rows = parse_table_invoice(file.read(), file.name)
+        file_rows, raw_txt = parse_table_invoice(file.read(), file.name)
         all_rows.extend(file_rows)
+        debug_texts[file.name] = raw_txt
         progress_bar.progress((i + 1) / len(uploaded_files))
 
     new_df = pd.DataFrame(all_rows)
@@ -262,3 +214,7 @@ if uploaded_files:
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
+
+    with st.expander("🔍 檢視 PDF 原始抽出文字（除錯用）"):
+        sel_file = st.selectbox("選擇檔案：", list(debug_texts.keys()))
+        st.text_area("原始文字內容：", value=debug_texts[sel_file], height=220)
