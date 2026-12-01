@@ -14,7 +14,7 @@ st.caption(
 
 
 def parse_table_invoice(file_bytes, filename):
-    """解析表格型 GP Cargo 發票（支援多行儲存格與完整 1~N 項次展開）"""
+    """解析表格型 GP Cargo 發票（依據項次座標切分，支援任意訂單號格式與多行儲存格）"""
     full_text = ""
     all_words = []
 
@@ -28,11 +28,8 @@ def parse_table_invoice(file_bytes, filename):
                 all_words.append(w)
 
     # ================= 1. INVOICE NUMBER =================
-    # 精準匹配如 1260915-M, 1260915-FP, 091726-005, 26-100508，避開門牌 9805
     invoice_number = ""
-    inv_code_match = re.search(
-        r"\b(\d{6,8}-[A-Za-z0-9]{1,5})\b", full_text
-    )
+    inv_code_match = re.search(r"\b(\d{6,8}-[A-Za-z0-9]{1,5})\b", full_text)
     if inv_code_match:
         invoice_number = inv_code_match.group(1).strip()
     else:
@@ -40,7 +37,6 @@ def parse_table_invoice(file_bytes, filename):
         if inv_2_match:
             invoice_number = inv_2_match.group(1).strip()
         else:
-            # 尋找 INVOICE # 下方的代碼（排除 9805）
             inv_below = re.search(
                 r"INVOICE\s*#\s+DATE\s*\n\s*([A-Za-z0-9\-]+)",
                 full_text,
@@ -77,48 +73,64 @@ def parse_table_invoice(file_bytes, filename):
         except ValueError:
             total_amount = None
 
-    # ================= 4. 依據 X 座標定位 BOL 與 SKU 欄位，按列切分 =================
+    # ================= 4. 依據表頭 X 座標定位 BOL 與 SKU，並以左側項次切分列 =================
     detail_items = []
     if all_words:
-        # 找出表頭中 BOL 與 SKU 的水平位置 (x0, x1)
+        hash_x_range = None
         bol_x_range = None
         sku_x_range = None
         qty_x0 = None
         dn_x0 = None
+        header_top_by_page = {}
 
         for w in all_words:
             txt_up = w["text"].upper()
-            if txt_up in ("BOL", "BOL#"):
+            if txt_up == "#":
+                hash_x_range = (w["x0"] - 10, w["x1"] + 15)
+                header_top_by_page[w["page"]] = w["top"]
+            elif txt_up in ("BOL", "BOL#"):
                 bol_x_range = (w["x0"] - 15, w["x1"] + 65)
+                header_top_by_page[w["page"]] = w["top"]
             elif txt_up in ("DN", "DN#"):
                 dn_x0 = w["x0"]
             elif txt_up == "SKU":
                 sku_x_range = (w["x0"] - 15, w["x1"] + 65)
+                header_top_by_page[w["page"]] = w["top"]
             elif txt_up == "QTY":
                 qty_x0 = w["x0"]
 
-        # 若有找到 DN 與 QTY 的表頭位置，用來精準界定 BOL 與 SKU 的右邊界
         if bol_x_range and dn_x0 and dn_x0 > bol_x_range[0]:
             bol_x_range = (bol_x_range[0], dn_x0 - 5)
         if sku_x_range and qty_x0 and qty_x0 > sku_x_range[0]:
             sku_x_range = (sku_x_range[0], qty_x0 - 5)
 
-        # 找出所有明細列的起始錨點 (IB開頭的訂單號，如 IB260922-2)
+        # 尋找表格最左側項次數字 (1, 2, 3...) 作為每列錨點
         row_anchors = []
         for w in all_words:
-            if re.match(r"^IB\d+-\d+$", w["text"], re.IGNORECASE):
-                row_anchors.append((w["page"], w["top"]))
+            p_num = w["page"]
+            min_y = header_top_by_page.get(p_num, 0) + 5
+            if w["top"] > min_y and re.match(r"^\d{1,3}$", w["text"]):
+                cx = (w["x0"] + w["x1"]) / 2
+                if hash_x_range and (hash_x_range[0] <= cx <= hash_x_range[1]):
+                    row_anchors.append((p_num, w["top"]))
+                elif not hash_x_range and cx < 75:
+                    row_anchors.append((p_num, w["top"]))
 
-        # 按頁碼與垂直座標排序
+        # 備援：若左側沒有項次欄，改抓訂單號欄 (x0 介於 65~135) 的首行
+        if not row_anchors:
+            for w in all_words:
+                p_num = w["page"]
+                min_y = header_top_by_page.get(p_num, 0) + 5
+                if w["top"] > min_y and re.match(r"^[A-Z]{2}\d+-\d+$", w["text"], re.IGNORECASE):
+                    row_anchors.append((p_num, w["top"]))
+
         row_anchors.sort(key=lambda x: (x[0], x[1]))
 
         if row_anchors and sku_x_range:
             for idx, (p_num, y_start) in enumerate(row_anchors):
-                # 決定這一列的垂直結束位置 (下一列的 top - 3，或頁尾 TOTAL 之前)
                 if idx + 1 < len(row_anchors) and row_anchors[idx + 1][0] == p_num:
                     y_end = row_anchors[idx + 1][1] - 3
                 else:
-                    # 同一頁最後一列：找該頁 TOTAL 或 Please make payment 的位置當作下邊界
                     page_bottoms = [
                         w["top"] - 5
                         for w in all_words
@@ -126,9 +138,8 @@ def parse_table_invoice(file_bytes, filename):
                         and w["top"] > y_start
                         and w["text"].upper() in ("TOTAL", "PLEASE")
                     ]
-                    y_end = min(page_bottoms) if page_bottoms else (y_start + 120)
+                    y_end = min(page_bottoms) if page_bottoms else (y_start + 130)
 
-                # 收集這一列高度範圍內的所有單字
                 row_words = [
                     w
                     for w in all_words
@@ -136,7 +147,6 @@ def parse_table_invoice(file_bytes, filename):
                 ]
                 row_words.sort(key=lambda w: (round(w["top"], 1), w["x0"]))
 
-                # 提取 BOL 欄位的字
                 bol_tokens = []
                 if bol_x_range:
                     bol_tokens = [
@@ -145,7 +155,6 @@ def parse_table_invoice(file_bytes, filename):
                         if bol_x_range[0] <= (w["x0"] + w["x1"]) / 2 <= bol_x_range[1]
                     ]
 
-                # 提取 SKU 欄位的字
                 sku_tokens = [
                     w["text"].strip()
                     for w in row_words
@@ -153,7 +162,6 @@ def parse_table_invoice(file_bytes, filename):
                 ]
 
                 bol_str = " / ".join(bol_tokens).strip()
-                # 合併因換行斷開的連字號料號 (例如 ['CLSCU-AA401-', '001'] -> 'CLSCU-AA401-001')
                 raw_sku_joined = "\n".join(sku_tokens)
                 raw_sku_joined = re.sub(r"-\s*\n\s*", "-", raw_sku_joined)
                 sku_lines = [
@@ -165,11 +173,9 @@ def parse_table_invoice(file_bytes, filename):
 
                 detail_items.append({"BOL": bol_str, "SKU": sku_str})
 
-    # 若未偵測到 IB 錨點，至少保留 1 列主檔資料
     if not detail_items:
         detail_items.append({"BOL": "", "SKU": ""})
 
-    # 組裝展開列：第 1 列放主檔資訊，第 2 列起留空
     rows = []
     for i, item in enumerate(detail_items):
         if i == 0:
@@ -225,7 +231,6 @@ if uploaded_files:
 
     new_df = pd.DataFrame(all_rows)
 
-    # 累加合併既有 Excel 邏輯
     if existing_file:
         try:
             old_df = pd.read_excel(existing_file)
@@ -242,11 +247,9 @@ if uploaded_files:
             f"🎉 成功解析 {len(uploaded_files)} 份發票（共展開 {len(new_df)} 列明細資料）！"
         )
 
-    # 預覽表格
     st.subheader("📊 擷取結果預覽")
     st.dataframe(final_df, use_container_width=True)
 
-    # 匯出 Excel
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         final_df.to_excel(writer, index=False, sheet_name="GP_Table_Invoices")
